@@ -103,6 +103,13 @@ int main() {
             resp.setContent("<h1>500 Internal Error</h1><p>Real exception caught: " + std::string(e.what()) + "</p>");
         }
     });
+    server.get("/metrics", [&server](const HttpRequest& req, HttpResponse& resp) {
+        (void)req;
+        std::string json = "{\"total_reqs\":" + std::to_string(server.getTotalReqs()) + 
+                           ", \"active_conns\":" + std::to_string(server.getActiveConns()) + "}";
+        resp.status_code = 200;
+        resp.setContent(json, "application/json");
+    });
     // 7. 启动服务器
     server.start();
     

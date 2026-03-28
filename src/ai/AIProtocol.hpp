@@ -15,7 +15,7 @@ struct AIHeader {
 };
 
 // 1. WebServer 发给 C++ 诊断进程的地址
-const char* const AI_SOCK_PATH = "/tmp/webserver_ai.sock";
+const char* const AI_SOCK_PATH = "./webserver_ai.sock";
 
 // 2. 【新增】C++ 诊断进程向 Python ChromaDB 请求上下文的地址
-const char* const CHROMA_SOCK_PATH = "/tmp/chroma_rag.sock";
+const char* const CHROMA_SOCK_PATH = "./chroma_rag.sock";

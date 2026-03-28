@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <functional>
 #include <memory>
+#include <atomic> // 新增
 
 #include "TcpServer.hpp" // 使用你新写的 TcpServer
 #include "TcpConnection.hpp" 
@@ -73,6 +74,9 @@ public:
     void post(const std::string& path, HandlerFunc handler);
     void any(const std::string& path, HandlerFunc handler);
 
+    // 【新增】供 Agent 拉取指标的接口
+    uint64_t getTotalReqs() const { return m_total_reqs.load(); }
+    int getActiveConns() const { return m_active_conns.load(); }
 private:
     // ===================== 回调函数 (对接 TcpServer) =====================
     // 处理新连接建立/断开
@@ -95,7 +99,18 @@ private:
     bool shouldKeepAlive(const HttpRequest& req);
     // ===================== 成员变量 =====================
     TcpServer server_; // 核心：只持有 TcpServer，不再持有 socket/epoll
+    // 【新增】原子计数器
+    EventLoop* loop_; // 保存 loop 指针以供定时器使用
+    std::atomic<uint64_t> m_total_reqs{0};
+    std::atomic<int> m_active_conns{0};
+    uint64_t m_last_total_reqs{0}; // 上一秒的请求总数
+    int m_cooldown{0};             // 报警冷却倒计时
+    // 【新增】独立的物理哨兵线程和运行标志
+    std::thread monitorThread_;
+    std::atomic<bool> isRunning_{false};
     
+    // 【新增】独立线程函数
+    void monitorLoop();
     // 路由表
     std::unordered_map<std::string, HandlerFunc> m_get_routes;
     std::unordered_map<std::string, HandlerFunc> m_post_routes;

@@ -4,6 +4,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <arpa/inet.h>   // 【新增】HTTP 客户端所需
+#include <netinet/in.h>  // 【新增】HTTP 客户端所需
 #include <unistd.h>
 #include <signal.h>
 #include <iostream>
@@ -18,16 +20,69 @@ void signal_handler(int signum) {
     g_running = 0;
 }
 
+// ==========================================
+// 🧠 1. 定义 Agent 的有限状态机 (FSM)
+// ==========================================
+enum class AgentState {
+    THINKING,      // 正在思考下一步行动
+    FETCH_METRICS, // 执行 Skill: 获取指标
+    ESCALATING,    // 执行 Skill: 上报云端
+    FINISHED,      // 执行 Skill: 结束巡检
+    ERROR_HALT     // 异常或超时熔断
+};
+
 class AIServer {
 private:
     llama_model* qwen_model_;
     llama_context* qwen_ctx_;
     llama_context_params qwen_cparams_; 
 
-    // 【新增】向 Python 旁路 Agent 请求 RAG 上下文
-    std::string fetchContextFromChroma(const std::string& query_log) {
+    // ==========================================
+    // 🛠️ 2. Agent Skills (工具库)
+    // ==========================================
+
+    // [Skill 1] 跨进程拉取网关 Metrics
+    std::string tool_get_gateway_metrics() {
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) return "{\"error\": \"Socket 创建失败\"}";
+        
+        struct sockaddr_in serv_addr;
+        memset(&serv_addr, 0, sizeof(serv_addr));
+        serv_addr.sin_family = AF_INET;
+        serv_addr.sin_port = htons(8080);
+        inet_pton(AF_INET, "127.0.0.1", &serv_addr.sin_addr);
+
+        // 设置超时防死锁
+        struct timeval tv;
+        tv.tv_sec = 1; tv.tv_usec = 0;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        if (connect(sock, (struct sockaddr*)&serv_addr, sizeof(serv_addr)) < 0) {
+            close(sock);
+            return "{\"error\": \"网关无响应(可能已阻塞或卡死)\"}";
+        }
+
+        std::string request = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        send(sock, request.c_str(), request.length(), 0);
+
+        char buffer[1024] = {0};
+        std::string response;
+        while (read(sock, buffer, 1023) > 0) {
+            response += buffer;
+            memset(buffer, 0, sizeof(buffer));
+        }
+        close(sock);
+        
+        size_t body_pos = response.find("\r\n\r\n");
+        if (body_pos != std::string::npos) return response.substr(body_pos + 4);
+        return response;
+    }
+
+    // [Skill 2] 向 Python 代理发起上报/代码检索
+    std::string fetchContextFromChroma(const std::string& query_payload) {
         int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (sock_fd < 0) return "【警告：无法连接本地 ChromaDB 检索服务】";
+        if (sock_fd < 0) return "【错误：无法连接本地 ChromaDB 代理】";
 
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
@@ -36,19 +91,17 @@ private:
 
         if (connect(sock_fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
             close(sock_fd);
-            return "【警告：Python ChromaDB 旁路服务未启动，降级为无上下文推理】";
+            return "【错误：Python 代理未启动】";
         }
 
-        // 发送查询长度和内容
-        uint32_t len = static_cast<uint32_t>(query_log.size());
+        uint32_t len = static_cast<uint32_t>(query_payload.size());
         write(sock_fd, &len, sizeof(len));
-        write(sock_fd, query_log.data(), len);
+        write(sock_fd, query_payload.data(), len);
 
-        // 接收召回的源码上下文
         uint32_t resp_len = 0;
         if (read(sock_fd, &resp_len, sizeof(resp_len)) <= 0) {
             close(sock_fd);
-            return "【警告：读取 ChromaDB 上下文失败】";
+            return "【错误：读取反馈失败】";
         }
 
         std::vector<char> buf(resp_len + 1, 0);
@@ -62,6 +115,7 @@ private:
         return std::string(buf.data());
     }
 
+    // LLM 底层推理黑盒
     std::string ask(const std::string& sys_prompt, const std::string& user_prompt) {
         std::string full_prompt = "<|im_start|>system\n" + sys_prompt + "<|im_end|>\n";
         full_prompt += "<|im_start|>user\n" + user_prompt + "<|im_end|>\n<|im_start|>assistant\n";
@@ -69,8 +123,6 @@ private:
     }
 
     std::string runLlamaInference(const std::string& prompt) {
-        // ... (此处完全保留你原有的 Qwen 推理生成代码，不需要任何修改)
-        // ... (包括 llama_tokenize, llama_decode, while循环生成等)
         std::string result;
         const llama_vocab* vocab = llama_model_get_vocab(qwen_model_);
         
@@ -81,7 +133,6 @@ private:
             n_tokens = llama_tokenize(vocab, prompt.c_str(), prompt.length(), tokens.data(), tokens.size(), true, true);
         }
         tokens.resize(n_tokens);
-
         if (n_tokens > 3000) { n_tokens = 3000; tokens.resize(3000); }
 
         llama_free(qwen_ctx_);
@@ -123,10 +174,8 @@ private:
     }
 
 public:
-    // 【修改】现在只需要传入 Qwen 的路径，不需要 BGE 和源码路径了！
     AIServer(const std::string& qwenPath) {
         llama_backend_init();
-
         auto qwen_mparams = llama_model_default_params();
         qwen_mparams.n_gpu_layers = 99; 
         qwen_model_ = llama_model_load_from_file(qwenPath.c_str(), qwen_mparams); 
@@ -138,7 +187,7 @@ public:
         qwen_cparams_.n_ubatch = 4096;
         qwen_ctx_ = llama_init_from_model(qwen_model_, qwen_cparams_); 
 
-        std::cout << "[AI Server] Qwen Model loaded. RAG delegated to Python ChromaDB." << std::endl;
+        std::cout << "[AI Server] Edge Agent Model Loaded." << std::endl;
     }
 
     ~AIServer() {
@@ -158,8 +207,7 @@ public:
         bind(server_fd, (struct sockaddr*)&addr, sizeof(addr));
         chmod(AI_SOCK_PATH, 0666);
         listen(server_fd, 5);
-
-        std::cout << "[AI Server] Listening on " << AI_SOCK_PATH << std::endl;
+        std::cout << "[AI Server] Edge Agent Listening on " << AI_SOCK_PATH << std::endl;
 
         while (g_running) {
             int client_fd = accept(server_fd, nullptr, nullptr);
@@ -187,47 +235,118 @@ private:
         buffer[header.length] = '\0';
         std::string user_input = buffer.data();
 
-        std::string output = infer(user_input, header.type);
+        // 触发 Agent 大循环
+        std::string output = infer_agent_loop(user_input);
 
         uint32_t out_len = static_cast<uint32_t>(output.size());
         write(fd, &out_len, sizeof(out_len));
         write(fd, output.data(), out_len);
     }
 
-    std::string infer(const std::string& input, AIMsgType type) {
-        std::cout << "[AI Server] Triggering Python ChromaDB for Context Retrieval..." << std::endl;
+    // ==========================================
+    // 🎡 3. 核心 ReAct + 状态机引擎
+    // ==========================================
+    std::string infer_agent_loop(const std::string& input) {
+        std::string sys_prompt = R"(你是一个C++网关本地的监控Agent。
+你必须评估系统健康状态。
+你只能且必须输出一段JSON调用工具：
+1. {"tool": "get_metrics"} : 获取当前吞吐量和连接数。
+2. {"tool": "escalate", "reason": "具体报警原因"} : 发现异常日志或指标异常，必须上报云端。
+3. {"tool": "report_safe"} : 系统安全，结束巡检。
 
-        // 1. 发起 RPC 调用，拿源码
-        std::string suspected_code = fetchContextFromChroma(input);
+严禁输出废话，只准输出 JSON 格式！)";
+
+        // 包含现场快照作为背景知识
+        std::string conversation = "【案发底层日志现场】\n" + input + "\nUser: 请检查系统状态。\n";
+        std::string final_report = "";
+        std::string current_metrics = "暂未采集";
         
-        std::cout << "\n\033[33m========== [DEBUG - 召回的真实源码] ==========\033[0m\n";
-        std::cout << suspected_code << std::endl;
-        std::cout << "\033[33m==============================================\033[0m\n\n";
+        AgentState state = AgentState::THINKING;
+        int step = 0;
+        const int MAX_STEPS = 3; // 绝对防御：防止死循环
 
-        // 2. 将三步推演合并为一次极其严密的思维链 (CoT) 请求
-        std::string sys_prompt = "你是一个顶级的 C++ 架构师和系统诊断专家。请务必按照严格的结构输出诊断报告。";
-        
-        std::string user_prompt = 
-            "【当前系统崩溃日志】\n" + input + 
-            "\n\n【本地知识库召回的可疑源码片段】\n" + suspected_code +
-            "\n\n请严格按照以下三个步骤进行思考和输出：\n"
-            "1. 【现象分析】：结合日志，解释表面发生了什么错误（例如引发了什么信号）。\n"
-            "2. 【逻辑推演】：定位到召回源码中的具体文件和行号，解释导致错误的根本原因（变量生命周期、空指针等）。\n"
-            "3. 【修复补丁】：直接给出修复该 Bug 的 C++ 源代码。\n"
-            "开始你的诊断：";
+        while (state != AgentState::FINISHED && state != AgentState::ESCALATING && state != AgentState::ERROR_HALT) {
+            step++;
+            if (step > MAX_STEPS) { state = AgentState::ERROR_HALT; break; }
 
-        // ================= 【查看最终发送的巨型 Prompt】 =================
-        std::cout << "\n\033[36m[DEBUG - 最终送入 Qwen 的完整 Prompt]\033[0m\n" << user_prompt << "\n\n";
+            std::cout << "\n\033[36m[FSM: THINKING - 思考轮次 " << step << "]\033[0m" << std::endl;
+            
+            // 喂入模型
+            std::string response = ask(sys_prompt, conversation);
+            std::cout << "Raw Output: " << response << std::endl;
 
-        // 3. 一次性完成诊断，节约显存，防止上下文丢失！
-        std::string final_res = ask(sys_prompt, user_prompt);
+            // 🛡️ 鲁棒性装甲：容错提取 JSON (应对大模型输出前后有废话的情况)
+            std::string json_str = response;
+            size_t start_pos = response.find("{");
+            size_t end_pos = response.rfind("}");
+            if (start_pos != std::string::npos && end_pos != std::string::npos && end_pos > start_pos) {
+                json_str = response.substr(start_pos, end_pos - start_pos + 1);
+            }
 
-        return final_res; // 大模型自己会把 1、2、3 步排版得漂漂亮亮
+            conversation += "Assistant: " + json_str + "\n";
+
+            // 解析意图与状态流转
+            if (json_str.find("\"get_metrics\"") != std::string::npos) {
+                state = AgentState::FETCH_METRICS;
+            } else if (json_str.find("\"escalate\"") != std::string::npos) {
+                state = AgentState::ESCALATING;
+            } else if (json_str.find("\"report_safe\"") != std::string::npos) {
+                state = AgentState::FINISHED;
+            } else {
+                // 幻觉容错机制
+                std::cout << "\033[33m[FSM Warning] 解析失败，已强制要求纠正\033[0m" << std::endl;
+                conversation += "Observation: 格式错误。请严格使用 {\"tool\": \"...\"} 的 JSON 格式重新调用！\n";
+                state = AgentState::THINKING; // 继续思考
+                continue;
+            }
+
+            // 执行各状态对应的动作
+            switch (state) {
+                case AgentState::FETCH_METRICS:
+                    std::cout << "\033[33m[FSM Action: FETCH_METRICS] 正在调用本地 API 获取指标...\033[0m" << std::endl;
+                    current_metrics = tool_get_gateway_metrics();
+                    std::cout << "Observation: " << current_metrics << std::endl;
+                    
+                    // 将观察结果拼入上下文，重置状态继续思考
+                    conversation += "Observation: 实时指标为 " + current_metrics + "。请据此给出决策(JSON)。\n";
+                    state = AgentState::THINKING; 
+                    break;
+
+                case AgentState::ESCALATING:
+                    std::cout << "\033[31m[FSM Action: ESCALATING] 触发云端！打包现场快照...\033[0m" << std::endl;
+                    {
+                        // 🌟 核心点：组装黄金 Payload（决策原因 + 瞬时指标 + 原始日志）
+                        std::string golden_payload = "【Agent 决策原因】:\n" + json_str + 
+                                                     "\n\n【案发瞬时指标】:\n" + current_metrics + 
+                                                     "\n\n【原始崩溃日志现场】:\n" + input;
+                        
+                        // 发送给 Python 进行处理
+                        std::string python_reply = fetchContextFromChroma("ESCALATE_ALERT:\n" + golden_payload);
+                        final_report = "🚨 已将隐患及现场切片上报云端 Agent。\n云端反馈:\n" + python_reply;
+                    }
+                    break;
+
+                case AgentState::FINISHED:
+                    std::cout << "\033[32m[FSM Action: FINISHED] 系统确认安全。\033[0m" << std::endl;
+                    final_report = "✅ 诊断完毕：Local Agent 判定系统当前健康。";
+                    break;
+
+                default: break;
+            }
+        }
+
+        // 熔断兜底处理
+        if (state == AgentState::ERROR_HALT) {
+            std::cout << "\033[31m[FSM 熔断] 超出最大思考步数，触发保底上报！\033[0m" << std::endl;
+            std::string python_reply = fetchContextFromChroma("ESCALATE_ALERT:\n【超时兜底报警】现场日志:\n" + input);
+            final_report = "⚠️ 状态机超时熔断，已执行兜底强制上报。\n云端反馈:\n" + python_reply;
+        }
+
+        return final_report;
     }
 };
 
 int main(int argc, char** argv) {
-    // 【修改点】因为裁掉了 BGE 和 Faiss，现在 C++ 只需要一个 Qwen 模型路径！
     if (argc < 2) {
         std::cerr << "Usage: " << argv[0] << " <qwen_model_path>" << std::endl;
         return 1;

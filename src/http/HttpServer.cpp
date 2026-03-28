@@ -4,11 +4,12 @@
 #include <sstream>
 #include "InetAddress.hpp"
 #include<string_view>
+#include "AIDiagnostics.hpp"
 // ===================== 构造与析构 =====================
 
 HttpServer::HttpServer(EventLoop* loop, int port, int threadNum)
     : server_(loop, InetAddress(port), "HttpServer"),
-      threadPool_(new ThreadPool(threadNum)) // 初始化
+      threadPool_(new ThreadPool(threadNum)),loop_(loop) // 初始化
 {
     // 注册回调：把 TcpServer 的网络事件映射到 HttpServer 的业务函数
     server_.setConnectionCallback(
@@ -17,12 +18,17 @@ HttpServer::HttpServer(EventLoop* loop, int port, int threadNum)
     server_.setMessageCallback(
         std::bind(&HttpServer::onMessage, this, std::placeholders::_1, std::placeholders::_2));
         
-    // 设置线程数量 (比如 4 个 worker 线程)
-    // server_.setThreadNum(4); 
+    // 【新增】启动独立哨兵线程
+    isRunning_ = true;
+    monitorThread_ = std::thread(&HttpServer::monitorLoop, this);
 }
 
 HttpServer::~HttpServer() {
     // 资源由 TcpServer 自动释放
+    isRunning_ = false;
+    if (monitorThread_.joinable()) {
+        monitorThread_.join();
+    }
 }
 
 void HttpServer::start() {
@@ -36,6 +42,7 @@ void HttpServer::start() {
 void HttpServer::onConnection(const TcpConnectionPtr& conn) {
     if (conn->connected()) {
         // 【修改】显式构造 std::string，避免 "const char*" + "char*" 的指针相加错误
+        m_active_conns++;
         AsyncLogger::getInstance().info(std::string("New Connection from ") + 
             inet_ntoa(conn->peerAddr().sin_addr) + ":" + 
             std::to_string(ntohs(conn->peerAddr().sin_port)));
@@ -139,6 +146,7 @@ bool HttpServer::parseHttp(Buffer* buf, HttpRequest& req) {
 
 // 业务路由处理
 void HttpServer::processRequest(const HttpRequest& req, HttpResponse& resp) {
+    m_total_reqs++;
     resp.version = "HTTP/1.1";
     resp.headers["Server"] = "Muduo-Like/1.0";
     
@@ -182,3 +190,37 @@ bool HttpServer::shouldKeepAlive(const HttpRequest& req) {
 void HttpServer::get(const std::string& path, HandlerFunc handler) { m_get_routes[path] = handler; }
 void HttpServer::post(const std::string& path, HandlerFunc handler) { m_post_routes[path] = handler; }
 void HttpServer::any(const std::string& path, HandlerFunc handler) { m_any_routes[path] = handler; }
+
+// 3. 【全新哨兵雷达】：生产环境极简静默版
+void HttpServer::monitorLoop() {
+    // 启动时报个道，然后立刻进入静默潜行
+    AsyncLogger::getInstance().info("🛸 [内部哨兵] 独立监控线程已启动，进入静默巡航模式...");
+    
+    while (isRunning_) {
+        // 雷打不动沉睡 1 秒，0% CPU 损耗
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        
+        uint64_t curr_reqs = m_total_reqs.load();
+        int conns = m_active_conns.load();
+        uint64_t qps = curr_reqs - m_last_total_reqs;
+        m_last_total_reqs = curr_reqs;
+
+        // 处理冷却期
+        if (m_cooldown > 0) {
+            m_cooldown--;
+        } 
+        // 🚨 黄金法则：平时闭嘴，只有满足高危条件时才发声！
+        else if (qps == 0 && conns >= 2) {
+            AsyncLogger::getInstance().warning("🚨 [网关哨兵] 探测到严重拥塞 (QPS=0, 活跃连接=" + std::to_string(conns) + ")！正在跨进程唤醒 AI Agent...");
+            
+            AIDiagnostics::getInstance().pushTask({
+                AIMsgType::FAULT_ANALYSIS,
+                "Gateway Zero-QPS Avalanche Alert",
+                AsyncLogger::getInstance().getRecentLogs(30),
+                "【触发原因】瞬时吞吐量归零，疑似发生死锁或线程池饥饿。当前连接数: " + std::to_string(conns)
+            });
+            
+            m_cooldown = 20; // 触发后，保持 20 秒静默冷却
+        }
+    }
+}

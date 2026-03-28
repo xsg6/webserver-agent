@@ -24,6 +24,13 @@ public:
     
     // 【新增】唤醒 Loop
     void wakeup();
+    // 【新增】线程安全地向时间轮添加定时任务
+    void addTimer(int id, int timeout, std::function<void()> cb) {
+        // 利用 runInLoop 确保多线程下的绝对安全
+        runInLoop([this, id, timeout, cb]() {
+            timer_.add(id, timeout, cb);
+        });
+    }
 private:
 // 【新增】处理 wakeup fd 的读事件
     void handleRead();

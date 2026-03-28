@@ -31,6 +31,14 @@ pkill -f "$PYTHON_AGENT"
 pkill -f "$(basename $AI_SERVER_BIN)"
 pkill -f "$(basename $WEBSERVER_BIN)"
 rm -f /tmp/webserver_ai.sock /tmp/chroma_rag.sock
+# 👇======== 【必须加上这段：强制释放 8080 端口】 ========👇
+if command -v fuser &> /dev/null; then
+    fuser -k -9 8080/tcp 2>/dev/null
+elif command -v lsof &> /dev/null; then
+    lsof -ti:8080 | xargs kill -9 2>/dev/null
+fi
+sleep 1 # 故意休眠 1 秒，给内核一点时间回收 TIME_WAIT 状态的端口
+# 👆=====================================================👆
 echo -e "${GREEN} -> 环境清理完毕！${NC}"
 
 # ---------------------------------------------------------
