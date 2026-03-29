@@ -19,7 +19,12 @@ volatile sig_atomic_t g_running = 1;
 void signal_handler(int signum) {
     g_running = 0;
 }
-
+static void llama_silent_log_callback(ggml_log_level level, const char * text, void * user_data) {
+    // 只有当底层发生致命错误时才打印，其他的废话全部丢弃！
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        std::cerr << text;
+    }
+}
 // ==========================================
 // 🧠 1. 定义 Agent 的有限状态机 (FSM)
 // ==========================================
@@ -74,8 +79,21 @@ private:
         }
         close(sock);
         
+        if (response.empty()) {
+            return "{\"error\": \"【致命】请求 /metrics 超时无响应！网关线程池可能已死锁。\"}";
+        }
+        
+        // 2. 这里定义第一次 body_pos（解析 HTTP 响应体）
         size_t body_pos = response.find("\r\n\r\n");
-        if (body_pos != std::string::npos) return response.substr(body_pos + 4);
+        if (body_pos != std::string::npos) {
+            std::string body = response.substr(body_pos + 4);
+            
+            // 3. 检查 Body 是否为空
+            if (body.empty()) {
+                return "{\"error\": \"网关返回了空内容，可能未注册路由\"}";
+            }
+            return body;
+        }
         return response;
     }
 
@@ -135,7 +153,10 @@ private:
         tokens.resize(n_tokens);
         if (n_tokens > 3000) { n_tokens = 3000; tokens.resize(3000); }
 
-        llama_free(qwen_ctx_);
+        if (qwen_ctx_) {
+            llama_free(qwen_ctx_);
+        }
+        // 基于常驻显存的模型，瞬间分配一个干净的新上下文（耗时约 70 毫秒）
         qwen_ctx_ = llama_init_from_model(qwen_model_, qwen_cparams_);
 
         llama_batch batch = llama_batch_init(4096, 0, 1);
@@ -175,6 +196,8 @@ private:
 
 public:
     AIServer(const std::string& qwenPath) {
+        // 【新增】在初始化后端之前，把底层日志劫持到我们的黑洞里
+        llama_log_set(llama_silent_log_callback, nullptr);
         llama_backend_init();
         auto qwen_mparams = llama_model_default_params();
         qwen_mparams.n_gpu_layers = 99; 
@@ -249,9 +272,11 @@ private:
     std::string infer_agent_loop(const std::string& input) {
         std::string sys_prompt = R"(你是一个C++网关本地的监控Agent。
 你必须评估系统健康状态。
+【核心纪律】：你目前只看到了日志表象，严禁直接得出结论！遇到警报，你必须先使用 get_metrics 工具获取活体数据！
+
 你只能且必须输出一段JSON调用工具：
 1. {"tool": "get_metrics"} : 获取当前吞吐量和连接数。
-2. {"tool": "escalate", "reason": "具体报警原因"} : 发现异常日志或指标异常，必须上报云端。
+2. {"tool": "escalate", "reason": "具体报警原因"} : 确认活体指标异常后，上报云端。
 3. {"tool": "report_safe"} : 系统安全，结束巡检。
 
 严禁输出废话，只准输出 JSON 格式！)";

@@ -54,19 +54,15 @@ void TcpConnection::clear(){
 void TcpConnection::send(const std::string& message) {
     if (state_ == kConnected) {
         if (loop_->isInLoopThread()) {
+            // 在当前 IO 线程，直接发送没问题，生命周期是安全的
             sendInLoop(message.data(), message.size());
         } else {
-            // 跨线程发送：拷贝数据，放入 Loop 任务队列
-            // 注意：这里为了简化直接用了 string 拷贝。高性能场景可以用 shared_ptr<string> 避免拷贝
-            loop_->runInLoop(
-                std::bind(&TcpConnection::sendInLoop, this, message.data(), message.size())); // 这里会有一次拷贝，如果message很大建议传shared_ptr
-            // 实际上为了编译通过且线程安全，这里 lambda 或者 bind 都要小心生命周期，shared_from_this() 是关键
-            /* 更严谨的写法：
-               std::string msg = message; // copy
-               loop_->runInLoop([self = shared_from_this(), msg]() {
-                   self->sendInLoop(msg.data(), msg.size());
-               });
-            */
+            // 🚨 跨线程发送：必须利用 lambda 的【值捕获】机制
+            // 1. self = shared_from_this()：确保在排队期间，连接对象不会被销毁
+            // 2. msg = message：触发 std::string 的深拷贝，把字符串实体存到堆里
+            loop_->runInLoop([self = shared_from_this(), msg = message]() {
+                self->sendInLoop(msg.data(), msg.size());
+            });
         }
     }
 }
@@ -127,67 +123,103 @@ void TcpConnection::sendInLoop(const void* data, size_t len) {
 
 void TcpConnection::handleRead() {
     int savedErrno = 0;
-    
-    // 使用 readv 实现分散读 (Scatter Read)
-    // 即使 Buffer 空间不够，也能读到栈上的 extrabuf，避免多次系统调用
-    thread_local char extrabuf[65536]; 
-    struct iovec vec[2];
-    const size_t writable = inputBuffer_.writableBytes();
-    
-    vec[0].iov_base = inputBuffer_.beginWrite();
-    vec[0].iov_len = writable;
-    vec[1].iov_base = extrabuf;
-    vec[1].iov_len = sizeof(extrabuf);
-    
-    // 如果 Buffer 够大，就不需要第二块
-    const int iovcnt = (writable < sizeof(extrabuf)) ? 2 : 1;
-    
-    ssize_t n = ::readv(channel_->fd(), vec, iovcnt);
-    
-    if (n > 0) {
-        // 更新 Buffer 写指针
-        if (static_cast<size_t>(n) <= writable) {
-            inputBuffer_.hasWritten(n);
-        } else {
-            inputBuffer_.hasWritten(writable);
-            inputBuffer_.append(extrabuf, n - writable);
-        }
+    bool read_something = false; // 标记本次唤醒是否真正读到了数据
+
+    // 【ET 模式核心改造 2】：循环 Read，直到 EAGAIN
+    while (true) {
+        thread_local char extrabuf[65536]; 
+        struct iovec vec[2];
+        const size_t writable = inputBuffer_.writableBytes();
         
-        // 【关键】回调业务层
-        if (messageCallback_) {
-            messageCallback_(shared_from_this(), &inputBuffer_);
+        vec[0].iov_base = inputBuffer_.beginWrite();
+        vec[0].iov_len = writable;
+        vec[1].iov_base = extrabuf;
+        vec[1].iov_len = sizeof(extrabuf);
+        
+        const int iovcnt = (writable < sizeof(extrabuf)) ? 2 : 1;
+        
+        ssize_t n = ::readv(channel_->fd(), vec, iovcnt);
+        
+        if (n > 0) {
+            read_something = true;
+            if (static_cast<size_t>(n) <= writable) {
+                inputBuffer_.hasWritten(n);
+            } else {
+                inputBuffer_.hasWritten(writable);
+                inputBuffer_.append(extrabuf, n - writable);
+            }
+        } else if (n == 0) {
+            // 对端关闭连接
+            handleClose();
+            break; 
+        } else {
+            // n < 0，出错了
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // 完美！内核态数据被我们彻底吸干了，安全退出循环
+                break; 
+            }
+            if (errno == EINTR) {
+                continue; // 被系统信号中断，继续重试
+            }
+            
+            // 发生真正的严重错误
+            savedErrno = errno;
+            AsyncLogger::getInstance().error("TcpConnection::handleRead error");
+            handleError();
+            break;
         }
-    } else if (n == 0) {
-        handleClose();
-    } else {
-        errno = savedErrno;
-        AsyncLogger::getInstance().error("TcpConnection::handleRead");
-        handleError();
+    }
+
+    // 【极其关键的性能优化】：把所有的包一口气吸到 inputBuffer_ 后，只触发一次业务回调！
+    // 这样能大幅减少业务层解析 HTTP 协议的上下文切换次数
+    if (read_something && messageCallback_) {
+        messageCallback_(shared_from_this(), &inputBuffer_);
     }
 }
 
 void TcpConnection::handleWrite() {
-    if (channel_->isWriting()) {
-        ssize_t n = ::write(channel_->fd(),
-                            outputBuffer_.peek(),
-                            outputBuffer_.readableBytes());
+    // 1. 【卫语句】提前拦截：如果当前通道已经关闭了写权限，直接返回
+    if (!channel_->isWriting()) {
+        AsyncLogger::getInstance().debug("Connection is down, no more writing");
+        return;
+    }
+
+    // 2. 【核心循环】疯狂写，直到写完或内核阻塞
+    while (outputBuffer_.readableBytes() > 0) {
+        ssize_t n = ::write(channel_->fd(), outputBuffer_.peek(), outputBuffer_.readableBytes());
+        
+        // 成功写入，挪动指针，直接进入下一次循环
         if (n > 0) {
             outputBuffer_.retrieve(n);
-            if (outputBuffer_.readableBytes() == 0) {
-                // 写完了，取消关注 EPOLLOUT，避免 busy loop
-                channel_->disableWriting();
-                if (writeCompleteCallback_) {
-                    loop_->queueInLoop(std::bind(writeCompleteCallback_, shared_from_this()));
-                }
-                if (state_ == kDisconnecting) {
-                    shutdownInLoop();
-                }
-            }
-        } else {
-            AsyncLogger::getInstance().error("TcpConnection::handleWrite");
+            continue; 
         }
-    } else {
-        AsyncLogger::getInstance().debug("Connection fd=" + std::to_string(channel_->fd()) + " is down, no more writing");
+        
+        // --- 走到这里说明 n <= 0，处理错误分支 ---
+        
+        if (errno == EINTR) {
+            continue; // 被系统信号中断，无视并重试
+        }
+        
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;    // 内核发送缓冲区已满，安全退出循环，等下一次 epoll 唤醒
+        }
+        
+        // 发生其他致命错误，直接熔断
+        AsyncLogger::getInstance().error("TcpConnection::handleWrite error");
+        handleError();
+        return; 
+    }
+
+    // 3. 【善后工作】如果数据全部成功塞进了内核
+    if (outputBuffer_.readableBytes() == 0) {
+        channel_->disableWriting(); // 取消关注 EPOLLOUT，防止 CPU 空转
+        
+        if (writeCompleteCallback_) {
+            loop_->queueInLoop(std::bind(writeCompleteCallback_, shared_from_this()));
+        }
+        if (state_ == kDisconnecting) {
+            shutdownInLoop();
+        }
     }
 }
 

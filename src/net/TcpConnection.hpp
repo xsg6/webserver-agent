@@ -50,7 +50,7 @@ public:
     // 供 TcpServer 调用
     void connectEstablished(); // 连接建立
     void connectDestroyed();   // 连接销毁
-
+    int fd() const { return socket_->getFd(); } //
 private:
     enum StateE { kDisconnected, kConnecting, kConnected, kDisconnecting };
 

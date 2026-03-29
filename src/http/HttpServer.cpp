@@ -17,7 +17,17 @@ HttpServer::HttpServer(EventLoop* loop, int port, int threadNum)
         
     server_.setMessageCallback(
         std::bind(&HttpServer::onMessage, this, std::placeholders::_1, std::placeholders::_2));
+    // 🌟 【新增】注册内部高优先级监控探针 API
+    this->get("/metrics", [this](const HttpRequest& req, HttpResponse& resp) {
+        // 让 C++ 在底层算好瞬时 QPS，直接喂给大模型
+        uint64_t qps = this->m_total_reqs.load() - this->m_last_total_reqs;
+        int conns = this->m_active_conns.load();
         
+        // 组装成 JSON 格式
+        std::string body = "{\"qps\": " + std::to_string(qps) + 
+                           ", \"active_conns\": " + std::to_string(conns) + "}";
+        resp.setContent(body, "application/json");
+    });
     // 【新增】启动独立哨兵线程
     isRunning_ = true;
     monitorThread_ = std::thread(&HttpServer::monitorLoop, this);
@@ -43,10 +53,17 @@ void HttpServer::onConnection(const TcpConnectionPtr& conn) {
     if (conn->connected()) {
         // 【修改】显式构造 std::string，避免 "const char*" + "char*" 的指针相加错误
         m_active_conns++;
+        loop_->addTimer(conn->fd(), 5000, [conn]() {
+            if (conn->connected()) {
+                AsyncLogger::getInstance().warning("Kick idle connection: " + conn->name());
+                conn->forceClose(); // 物理清理
+            }
+        });
         AsyncLogger::getInstance().info(std::string("New Connection from ") + 
             inet_ntoa(conn->peerAddr().sin_addr) + ":" + 
             std::to_string(ntohs(conn->peerAddr().sin_port)));
     } else {
+        m_active_conns--;
         AsyncLogger::getInstance().info("Connection disconnected: " + conn->name());
     }
 }
@@ -117,8 +134,8 @@ bool HttpServer::parseHttp(Buffer* buf, HttpRequest& req) {
         if (colon != std::string::npos) {
             std::string_view sv_line(line);//将string转成string_view
             //仅做指针偏移，不做内存拷贝
-            std::string_view key = line.substr(0, colon);
-            std::string_view val = line.substr(colon + 1);
+            std::string_view key = sv_line.substr(0, colon);
+            std::string_view val = sv_line.substr(colon + 1);
             size_t first_not_space = val.find_first_not_of(' ');
             if (first_not_space != std::string::npos) val = val.substr(first_not_space);
             req.headers.emplace(key, val);
@@ -207,7 +224,14 @@ void HttpServer::monitorLoop() {
 
         // 处理冷却期
         if (m_cooldown > 0) {
-            m_cooldown--;
+            // 如果活跃连接数已经掉下去了，说明系统已自愈或剔除成功
+            // 此时提前结束冷却，让哨兵恢复敏锐度
+            if (m_active_conns.load() < 2) { 
+                m_cooldown = 0; 
+                AsyncLogger::getInstance().info("🛸 [哨兵] 系统指标恢复正常，提前解除静默模式。");
+            } else {
+                m_cooldown--;
+            }
         } 
         // 🚨 黄金法则：平时闭嘴，只有满足高危条件时才发声！
         else if (qps == 0 && conns >= 2) {
@@ -215,12 +239,12 @@ void HttpServer::monitorLoop() {
             
             AIDiagnostics::getInstance().pushTask({
                 AIMsgType::FAULT_ANALYSIS,
-                "Gateway Zero-QPS Avalanche Alert",
+                "Gateway Alert",
                 AsyncLogger::getInstance().getRecentLogs(30),
-                "【触发原因】瞬时吞吐量归零，疑似发生死锁或线程池饥饿。当前连接数: " + std::to_string(conns)
+                "【系统警报】内部哨兵探测到网络异常阻塞。请你立刻排查当前状态！" 
             });
             
-            m_cooldown = 20; // 触发后，保持 20 秒静默冷却
+            m_cooldown = 5; // 触发后，保持 5 秒静默冷却
         }
     }
 }

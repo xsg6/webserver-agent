@@ -53,44 +53,46 @@ void TcpServer::start() {
 }
 
 void TcpServer::handleNewConnection() {
-    // 1. Accept 获取新连接
-    std::unique_ptr<Socket> clientSock = serverSocket_->acceptUnique();
-    if (!clientSock) {
-        // accept 失败可能是惊群或资源耗尽，记录日志但不退出
-        return;
+    while (true) {
+        // 1. Accept 获取新连接
+        std::unique_ptr<Socket> clientSock = serverSocket_->acceptUnique();
+        if (!clientSock) {
+            // accept 失败可能是惊群或资源耗尽，记录日志但不退出
+            return;
+        }
+
+        // 2. 【关键】转移 FD 所有权
+        // 我们从 clientSock 中拿出 fd，交给 TcpConnection 管理
+        // 如果不 releaseFd，clientSock 析构时会关闭 fd
+        int sockfd = clientSock->releaseFd(); 
+        
+        // 获取对端地址
+        struct sockaddr_in peerAddr; 
+        socklen_t len = sizeof(peerAddr);
+        ::getpeername(sockfd, (struct sockaddr*)&peerAddr, &len);
+        
+        // 获取本地地址
+        struct sockaddr_in localAddr;
+        socklen_t len2 = sizeof(localAddr);
+        ::getsockname(sockfd, (struct sockaddr*)&localAddr, &len2);
+
+        // 3. 创建 Connection 对象
+        std::string connName = name_ + "-" + std::to_string(nextConnId_++);
+        AsyncLogger::getInstance().info("TcpServer::newConnection [" + name_ + "] - new connection [" + connName + "]");
+
+        TcpConnectionPtr conn=TlsObjectPool<TcpConnection>::get(loop_, connName, sockfd, localAddr, peerAddr);
+        connections_[connName] = conn;
+
+        // 4. 设置回调
+        conn->setConnectionCallback(connectionCallback_);
+        conn->setMessageCallback(messageCallback_);
+        conn->setWriteCompleteCallback(nullptr); // 如果需要流控，这里设置
+        // 设置关闭回调：当 TcpConnection 断开时，通知 TcpServer 把它从 map 中移除
+        conn->setCloseCallback(std::bind(&TcpServer::removeConnection, this, std::placeholders::_1));
+
+        // 5. 启动连接 (注册到 epoll)
+        loop_->runInLoop(std::bind(&TcpConnection::connectEstablished, conn));
     }
-
-    // 2. 【关键】转移 FD 所有权
-    // 我们从 clientSock 中拿出 fd，交给 TcpConnection 管理
-    // 如果不 releaseFd，clientSock 析构时会关闭 fd
-    int sockfd = clientSock->releaseFd(); 
-    
-    // 获取对端地址
-    struct sockaddr_in peerAddr; 
-    socklen_t len = sizeof(peerAddr);
-    ::getpeername(sockfd, (struct sockaddr*)&peerAddr, &len);
-    
-    // 获取本地地址
-    struct sockaddr_in localAddr;
-    socklen_t len2 = sizeof(localAddr);
-    ::getsockname(sockfd, (struct sockaddr*)&localAddr, &len2);
-
-    // 3. 创建 Connection 对象
-    std::string connName = name_ + "-" + std::to_string(nextConnId_++);
-    AsyncLogger::getInstance().info("TcpServer::newConnection [" + name_ + "] - new connection [" + connName + "]");
-
-    TcpConnectionPtr conn=TlsObjectPool<TcpConnection>::get(loop_, connName, sockfd, localAddr, peerAddr);
-    connections_[connName] = conn;
-
-    // 4. 设置回调
-    conn->setConnectionCallback(connectionCallback_);
-    conn->setMessageCallback(messageCallback_);
-    conn->setWriteCompleteCallback(nullptr); // 如果需要流控，这里设置
-    // 设置关闭回调：当 TcpConnection 断开时，通知 TcpServer 把它从 map 中移除
-    conn->setCloseCallback(std::bind(&TcpServer::removeConnection, this, std::placeholders::_1));
-
-    // 5. 启动连接 (注册到 epoll)
-    loop_->runInLoop(std::bind(&TcpConnection::connectEstablished, conn));
 }
 
 void TcpServer::removeConnection(const TcpConnectionPtr& conn) {

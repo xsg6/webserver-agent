@@ -26,10 +26,10 @@ echo -e "${CYAN}======================================================${NC}"
 # ---------------------------------------------------------
 # [Step 1] 暴力清理历史战场 (移到最前面，防止端口和文件被占用)
 # ---------------------------------------------------------
-echo -e "\n${YELLOW}[1/5] 🧹 清理历史进程与残留通信 Socket...${NC}"
-pkill -f "$PYTHON_AGENT"
-pkill -f "$(basename $AI_SERVER_BIN)"
-pkill -f "$(basename $WEBSERVER_BIN)"
+echo -e "\n${YELLOW}[1/5] 🧹 执行强制猎杀清理...${NC}"
+pkill -9 -f "$PYTHON_AGENT" 2>/dev/null
+pkill -9 -f "$(basename $AI_SERVER_BIN)" 2>/dev/null
+pkill -9 -f "$(basename $WEBSERVER_BIN)" 2>/dev/null
 rm -f /tmp/webserver_ai.sock /tmp/chroma_rag.sock
 # 👇======== 【必须加上这段：强制释放 8080 端口】 ========👇
 if command -v fuser &> /dev/null; then
